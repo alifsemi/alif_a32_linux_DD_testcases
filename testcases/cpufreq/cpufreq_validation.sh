@@ -2,9 +2,14 @@
 # =============================================================================
 # CPUFreq Validation Test Script
 # Platform : Linux 6.12 / Yocto 5.0
-# Policy   : policy0 (CPU0, CPU1)
+# Policy   : policy0
+#            e6 : CPU0 only (one A32 core)
+#            e8 : CPU0 and CPU1 (two A32 cores)
 # Min Freq : 25000 KHz | Max Freq : 800000 KHz
-# Governors: ondemand, userspace, performance, schedutil
+# Governors: e6 : conservative, ondemand, userspace, performance
+#            e8 : ondemand, userspace, performance, schedutil
+#            schedutil needs SMP, so it is not built on unicore E6.
+# Usage    : cpufreq_validation.sh e6 | cpufreq_validation.sh e8
 # =============================================================================
 
 POLICY="/sys/devices/system/cpu/cpufreq/policy0"
@@ -31,6 +36,12 @@ AVAILABLE_FREQS="800000 400000 266667 200000 160000 133333 114285 100000 \
 
 MIN_FREQ=25000
 MAX_FREQ=800000
+
+# Set from the first argument. e6 is unicore, e8 is dual-core.
+SOC=""
+NUM_CPUS=0
+EXPECTED_GOVS=""
+DEFAULT_GOV=""
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -84,6 +95,18 @@ get_cpu_online_status() {
     else
         cat "$CPU1_ONLINE" 2>/dev/null
     fi
+}
+
+# E8 has CPU1. E6 does not.
+has_cpu1() {
+    [ "$NUM_CPUS" -eq 2 ]
+}
+
+usage() {
+    echo "Usage: $0 <e6|e8> [--test sanity|governor|frequency|boundary|performance|latency]"
+    echo "  e6 : Ensemble E6, one A32 core (CPU0)"
+    echo "  e8 : Ensemble E8, two A32 cores (CPU0 and CPU1)"
+    exit 1
 }
 
 set_governor() {
@@ -156,12 +179,20 @@ test_basic_sanity() {
         print_result "scaling_cur_freq is readable" "FAIL" "Empty or not found"
     fi
 
-    # Check affected CPUs
+    # Check affected CPUs. E6 policy covers CPU0. E8 policy covers CPU0 and CPU1.
     CPUS=$(cat "$POLICY/affected_cpus" 2>/dev/null)
-    if echo "$CPUS" | grep -q "0" && echo "$CPUS" | grep -q "1"; then
-        print_result "Affected CPUs contain CPU0 and CPU1: [$CPUS]" "PASS"
+    if has_cpu1; then
+        if echo "$CPUS" | grep -q "0" && echo "$CPUS" | grep -q "1"; then
+            print_result "Affected CPUs contain CPU0 and CPU1: [$CPUS]" "PASS"
+        else
+            print_result "Affected CPUs contain CPU0 and CPU1" "FAIL" "Got: [$CPUS]"
+        fi
     else
-        print_result "Affected CPUs contain CPU0 and CPU1" "FAIL" "Got: [$CPUS]"
+        if echo "$CPUS" | grep -q "0" && ! echo "$CPUS" | grep -q "1"; then
+            print_result "Affected CPUs contain CPU0: [$CPUS]" "PASS"
+        else
+            print_result "Affected CPUs contain CPU0" "FAIL" "Got: [$CPUS]"
+        fi
     fi
 
     # Check CPU0 cpufreq directory exists
@@ -172,10 +203,12 @@ test_basic_sanity() {
     fi
 
     # Check CPU1 cpufreq directory exists
-    if [ -d "$CPU1_PATH/cpufreq" ]; then
-        print_result "CPU1 cpufreq directory exists" "PASS"
-    else
-        print_result "CPU1 cpufreq directory exists" "FAIL" "Directory not found"
+    if has_cpu1; then
+        if [ -d "$CPU1_PATH/cpufreq" ]; then
+            print_result "CPU1 cpufreq directory exists" "PASS"
+        else
+            print_result "CPU1 cpufreq directory exists" "FAIL" "Directory not found"
+        fi
     fi
 
     # Check CPU0 current frequency
@@ -187,23 +220,31 @@ test_basic_sanity() {
     fi
 
     # Check CPU1 current frequency
-    CPU1_FREQ=$(read_cpu1_freq)
-    if [ -n "$CPU1_FREQ" ]; then
-        print_result "CPU1 scaling_cur_freq is readable: $CPU1_FREQ KHz" "PASS"
+    if has_cpu1; then
+        CPU1_FREQ=$(read_cpu1_freq)
+        if [ -n "$CPU1_FREQ" ]; then
+            print_result "CPU1 scaling_cur_freq is readable: $CPU1_FREQ KHz" "PASS"
+        else
+            print_result "CPU1 scaling_cur_freq is readable" "FAIL" "Empty or not found"
+        fi
+
+        # Verify CPU0 and CPU1 share same frequency (same policy)
+        if [ "$CPU0_FREQ" == "$CPU1_FREQ" ]; then
+            print_result "CPU0 and CPU1 frequencies match (shared policy): $CPU0_FREQ KHz" "PASS"
+        else
+            print_result "CPU0 and CPU1 frequencies match" "FAIL" "CPU0: $CPU0_FREQ, CPU1: $CPU1_FREQ"
+        fi
     else
-        print_result "CPU1 scaling_cur_freq is readable" "FAIL" "Empty or not found"
+        if [ -n "$CPU0_FREQ" ] && [ "$CPU0_FREQ" == "$CUR" ]; then
+            print_result "CPU0 frequency matches policy0: $CPU0_FREQ KHz" "PASS"
+        else
+            print_result "CPU0 frequency matches policy0" "FAIL" "CPU0: $CPU0_FREQ, policy: $CUR"
+        fi
     fi
 
-    # Verify CPU0 and CPU1 share same frequency (same policy)
-    if [ "$CPU0_FREQ" == "$CPU1_FREQ" ]; then
-        print_result "CPU0 and CPU1 frequencies match (shared policy): $CPU0_FREQ KHz" "PASS"
-    else
-        print_result "CPU0 and CPU1 frequencies match" "FAIL" "CPU0: $CPU0_FREQ, CPU1: $CPU1_FREQ"
-    fi
-
-    # Check available governors
+    # Check the governors built for this SoC. schedutil depends on SMP.
     GOVS=$(cat "$POLICY/scaling_available_governors" 2>/dev/null)
-    for gov in ondemand userspace performance schedutil; do
+    for gov in $EXPECTED_GOVS; do
         if echo "$GOVS" | grep -q "$gov"; then
             print_result "Governor '$gov' is available" "PASS"
         else
@@ -228,7 +269,7 @@ test_basic_sanity() {
 test_governor_switch() {
     print_header "TEST 2: Governor Switch Tests"
 
-    for gov in performance ondemand schedutil userspace; do
+    for gov in $EXPECTED_GOVS; do
         set_governor "$gov"
         ACTUAL=$(get_governor)
         if [ "$ACTUAL" == "$gov" ]; then
@@ -253,11 +294,10 @@ test_frequency_scaling() {
         return
     fi
 
-    # Test min frequency on both CPUs
+    # Test min frequency. CPU1 is checked on E8 only.
     set_freq "$MIN_FREQ"
     ACTUAL=$(read_freq)
     CPU0_FREQ=$(read_cpu0_freq)
-    CPU1_FREQ=$(read_cpu1_freq)
     if [ "$ACTUAL" == "$MIN_FREQ" ]; then
         print_result "Set and verify min frequency ($MIN_FREQ KHz)" "PASS"
     else
@@ -268,17 +308,19 @@ test_frequency_scaling() {
     else
         print_result "CPU0 at min frequency ($MIN_FREQ KHz)" "FAIL" "Got: $CPU0_FREQ"
     fi
-    if [ "$CPU1_FREQ" == "$MIN_FREQ" ]; then
-        print_result "CPU1 at min frequency ($MIN_FREQ KHz)" "PASS"
-    else
-        print_result "CPU1 at min frequency ($MIN_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+    if has_cpu1; then
+        CPU1_FREQ=$(read_cpu1_freq)
+        if [ "$CPU1_FREQ" == "$MIN_FREQ" ]; then
+            print_result "CPU1 at min frequency ($MIN_FREQ KHz)" "PASS"
+        else
+            print_result "CPU1 at min frequency ($MIN_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+        fi
     fi
 
-    # Test max frequency on both CPUs
+    # Test max frequency. CPU1 is checked on E8 only.
     set_freq "$MAX_FREQ"
     ACTUAL=$(read_freq)
     CPU0_FREQ=$(read_cpu0_freq)
-    CPU1_FREQ=$(read_cpu1_freq)
     if [ "$ACTUAL" == "$MAX_FREQ" ]; then
         print_result "Set and verify max frequency ($MAX_FREQ KHz)" "PASS"
     else
@@ -289,10 +331,13 @@ test_frequency_scaling() {
     else
         print_result "CPU0 at max frequency ($MAX_FREQ KHz)" "FAIL" "Got: $CPU0_FREQ"
     fi
-    if [ "$CPU1_FREQ" == "$MAX_FREQ" ]; then
-        print_result "CPU1 at max frequency ($MAX_FREQ KHz)" "PASS"
-    else
-        print_result "CPU1 at max frequency ($MAX_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+    if has_cpu1; then
+        CPU1_FREQ=$(read_cpu1_freq)
+        if [ "$CPU1_FREQ" == "$MAX_FREQ" ]; then
+            print_result "CPU1 at max frequency ($MAX_FREQ KHz)" "PASS"
+        else
+            print_result "CPU1 at max frequency ($MAX_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+        fi
     fi
 
     # Step through all available frequencies
@@ -375,7 +420,6 @@ test_performance_governor() {
     sleep 1
     FREQ=$(read_freq)
     CPU0_FREQ=$(read_cpu0_freq)
-    CPU1_FREQ=$(read_cpu1_freq)
 
     if [ "$FREQ" == "$MAX_FREQ" ]; then
         print_result "Performance governor locks policy to max frequency ($MAX_FREQ KHz)" "PASS"
@@ -391,24 +435,29 @@ test_performance_governor() {
     fi
 
     # Verify CPU1 at max
-    if [ "$CPU1_FREQ" == "$MAX_FREQ" ]; then
-        print_result "CPU1 at max frequency under performance governor ($MAX_FREQ KHz)" "PASS"
-    else
-        print_result "CPU1 at max frequency under performance governor ($MAX_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+    if has_cpu1; then
+        CPU1_FREQ=$(read_cpu1_freq)
+        if [ "$CPU1_FREQ" == "$MAX_FREQ" ]; then
+            print_result "CPU1 at max frequency under performance governor ($MAX_FREQ KHz)" "PASS"
+        else
+            print_result "CPU1 at max frequency under performance governor ($MAX_FREQ KHz)" "FAIL" "Got: $CPU1_FREQ"
+        fi
     fi
 
-    # Verify both CPUs stay at max under repeated reads
+    # Verify the online cores stay at max under repeated reads
     STABLE_CPU0=1
     STABLE_CPU1=1
     for i in 1 2 3; do
         sleep 1
         F0=$(read_cpu0_freq)
-        F1=$(read_cpu1_freq)
         if [ "$F0" != "$MAX_FREQ" ]; then
             STABLE_CPU0=0
         fi
-        if [ "$F1" != "$MAX_FREQ" ]; then
-            STABLE_CPU1=0
+        if has_cpu1; then
+            F1=$(read_cpu1_freq)
+            if [ "$F1" != "$MAX_FREQ" ]; then
+                STABLE_CPU1=0
+            fi
         fi
     done
 
@@ -418,10 +467,12 @@ test_performance_governor() {
         print_result "CPU0 frequency stable at max under performance governor" "FAIL" "Frequency fluctuated"
     fi
 
-    if [ "$STABLE_CPU1" -eq 1 ]; then
-        print_result "CPU1 frequency stable at max under performance governor" "PASS"
-    else
-        print_result "CPU1 frequency stable at max under performance governor" "FAIL" "Frequency fluctuated"
+    if has_cpu1; then
+        if [ "$STABLE_CPU1" -eq 1 ]; then
+            print_result "CPU1 frequency stable at max under performance governor" "PASS"
+        else
+            print_result "CPU1 frequency stable at max under performance governor" "FAIL" "Frequency fluctuated"
+        fi
     fi
 }
 
@@ -485,17 +536,22 @@ print_summary() {
 # =============================================================================
 
 restore_defaults() {
-    log "\n${YELLOW}Restoring default governor (schedutil)...${NC}"
-    set_governor "schedutil"
+    log "\n${YELLOW}Restoring default governor (${DEFAULT_GOV})...${NC}"
+    set_governor "$DEFAULT_GOV"
     echo "$MAX_FREQ" > "$POLICY/scaling_max_freq"
     echo "$MIN_FREQ" > "$POLICY/scaling_min_freq"
-    # Ensure CPU1 is online
-    [ -f "$CPU1_ONLINE" ] && echo 1 > "$CPU1_ONLINE" 2>/dev/null
+    # Ensure CPU1 is online on the dual-core SoC
+    if has_cpu1; then
+        [ -f "$CPU1_ONLINE" ] && echo 1 > "$CPU1_ONLINE" 2>/dev/null
+    fi
     sleep 1
-    # Verify both CPUs are operational
     CPU0_FREQ=$(read_cpu0_freq)
-    CPU1_FREQ=$(read_cpu1_freq)
-    log "Default state restored. CPU0: $CPU0_FREQ KHz, CPU1: $CPU1_FREQ KHz"
+    if has_cpu1; then
+        CPU1_FREQ=$(read_cpu1_freq)
+        log "Default state restored. CPU0: $CPU0_FREQ KHz, CPU1: $CPU1_FREQ KHz"
+    else
+        log "Default state restored. CPU0: $CPU0_FREQ KHz"
+    fi
 }
 
 # =============================================================================
@@ -503,12 +559,43 @@ restore_defaults() {
 # =============================================================================
 
 main() {
+    if [ $# -lt 1 ]; then
+        usage
+    fi
+
+    case "$1" in
+        e6|E6)
+            SOC="E6"
+            NUM_CPUS=1
+            # schedutil depends on SMP and is not built for unicore E6.
+            EXPECTED_GOVS="conservative ondemand userspace performance"
+            DEFAULT_GOV="ondemand"
+            ;;
+        e8|E8)
+            SOC="E8"
+            NUM_CPUS=2
+            EXPECTED_GOVS="ondemand userspace performance schedutil"
+            DEFAULT_GOV="schedutil"
+            ;;
+        *)
+            usage
+            ;;
+    esac
+    shift
+
     check_root
+
+    if [ "$NUM_CPUS" -eq 1 ]; then
+        CORE_DESC="1 A32 core (CPU0)"
+    else
+        CORE_DESC="2 A32 cores (CPU0, CPU1)"
+    fi
 
     log "${CYAN}"
     log "============================================================"
     log "  CPUFreq Validation Test Script"
     log "  Platform : Linux 6.12 / Yocto 5.0"
+    log "  SoC      : $SOC ($CORE_DESC)"
     log "  Date     : $(date)"
     log "  Host     : $(hostname)"
     log "  Kernel   : $(uname -r)"
@@ -527,12 +614,11 @@ main() {
                 performance)  test_performance_governor ;;
                 latency)      test_transition_latency ;;
                 *)
-                    log "Usage: $0 --test [sanity|governor|frequency|boundary|performance|latency]"
-                    exit 1
+                    usage
                     ;;
             esac
             ;;
-        *)
+        "")
             # Run all tests
             test_basic_sanity
             test_governor_switch
@@ -540,6 +626,9 @@ main() {
             test_boundary
             test_performance_governor
             test_transition_latency
+            ;;
+        *)
+            usage
             ;;
     esac
 
